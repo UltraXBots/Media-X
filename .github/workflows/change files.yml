@@ -1,0 +1,215 @@
+
+name: MediaX Source Setup
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mediax-source-setup
+  cancel-in-progress: false
+
+jobs:
+  configure:
+    name: Configure MediaX Source
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Configure MediaX Source
+        shell: bash
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+
+          APP_ID = "com.mediax.app"
+          APP_NAME = "MediaX"
+
+          root = Path.cwd()
+          changes = []
+
+          def save(path, content):
+              if path.read_text(encoding="utf-8") != content:
+                  path.write_text(content, encoding="utf-8")
+                  changes.append(str(path))
+
+          def replace_constant(text, name, value):
+              pattern = (
+                  r'(^\s*public\s+static\s+final\s+String\s+'
+                  + re.escape(name)
+                  + r'\s*=\s*)"[^"]*"'
+              )
+              result, count = re.subn(
+                  pattern,
+                  lambda m: m.group(1) + '"' + value + '"',
+                  text,
+                  count=1,
+                  flags=re.MULTILINE
+              )
+              if count != 1:
+                  raise RuntimeError(
+                      f"Cannot find Java constant: {name}"
+                  )
+              return result
+
+          # 1. Configure Gradle
+          gradle = root / "app/build.gradle"
+
+          if not gradle.exists():
+              raise RuntimeError("app/build.gradle not found")
+
+          text = gradle.read_text(encoding="utf-8")
+
+          app_id_pattern = (
+              r'(?m)^(\s*)applicationId\s+["\'][^"\']+["\']'
+          )
+
+          if re.search(app_id_pattern, text):
+              text = re.sub(
+                  app_id_pattern,
+                  lambda m: m.group(1) +
+                  f'applicationId "{APP_ID}"',
+                  text,
+                  count=1
+              )
+          else:
+              match = re.search(
+                  r'(?m)^(\s*)defaultConfig\s*\{',
+                  text
+              )
+              if not match:
+                  raise RuntimeError("defaultConfig block not found")
+
+              indent = match.group(1) + "    "
+              text = (
+                  text[:match.end()]
+                  + f'\n{indent}applicationId "{APP_ID}"'
+                  + text[match.end():]
+              )
+
+          for key, value in [
+              ("TERMUX_PACKAGE_NAME", APP_ID),
+              ("TERMUX_APP_NAME", APP_NAME),
+          ]:
+              pattern = (
+                  r'(?m)^(\s*manifestPlaceholders\.'
+                  + key + r'\s*=\s*)["\'][^"\']*["\']'
+              )
+              text, count = re.subn(
+                  pattern,
+                  lambda m: m.group(1) + f'"{value}"',
+                  text,
+                  count=1
+              )
+              if count != 1:
+                  raise RuntimeError(
+                      f"Gradle placeholder missing: {key}"
+                  )
+
+          save(gradle, text)
+
+          # 2. Configure TermuxConstants
+          constants = list(root.rglob("TermuxConstants.java"))
+
+          if not constants:
+              raise RuntimeError("TermuxConstants.java not found")
+
+          for path in constants:
+              text = path.read_text(encoding="utf-8")
+              text = replace_constant(
+                  text, "TERMUX_PACKAGE_NAME", APP_ID
+              )
+              text = replace_constant(
+                  text, "TERMUX_APP_NAME", APP_NAME
+              )
+              save(path, text)
+
+          # 3. Configure Android resource XML entities
+          xml_files = list(root.rglob("strings.xml"))
+          package_entities = 0
+          name_entities = 0
+
+          for path in xml_files:
+              if "src/main/res/values" not in path.as_posix():
+                  continue
+
+              text = path.read_text(encoding="utf-8")
+
+              text, p = re.subn(
+                  r'<!ENTITY\s+TERMUX_PACKAGE_NAME\s+"[^"]*"\s*>',
+                  f'<!ENTITY TERMUX_PACKAGE_NAME "{APP_ID}">',
+                  text
+              )
+
+              text, n = re.subn(
+                  r'<!ENTITY\s+TERMUX_APP_NAME\s+"[^"]*"\s*>',
+                  f'<!ENTITY TERMUX_APP_NAME "{APP_NAME}">',
+                  text
+              )
+
+              package_entities += p
+              name_entities += n
+              save(path, text)
+
+          if package_entities == 0 or name_entities == 0:
+              raise RuntimeError(
+                  "Required XML entities were not found. "
+                  "Check app and termux-shared strings.xml."
+              )
+
+          # 4. Update static package references in shortcut
+          # and preference XML files only.
+          xml_targets = set(root.rglob("shortcut.xml"))
+          xml_targets.update(root.rglob("*_preferences.xml"))
+
+          for path in sorted(xml_targets):
+              text = path.read_text(encoding="utf-8")
+              text = text.replace("com.termux", APP_ID)
+              save(path, text)
+
+          print("\nMediaX source configuration complete.")
+          print(f"Application ID: {APP_ID}")
+          print(f"Application Name: {APP_NAME}")
+          print(f"XML package entities: {package_entities}")
+          print(f"XML name entities: {name_entities}")
+          print("\nModified files:")
+
+          for item in changes:
+              print(" -", item)
+
+          if not changes:
+              print("No changes required.")
+
+          PY
+
+      - name: Validate Changes
+        run: |
+          echo "Checking MediaX configuration..."
+
+          grep -nE \
+            'applicationId|TERMUX_PACKAGE_NAME|TERMUX_APP_NAME' \
+            app/build.gradle
+
+          echo "Checking whitespace errors..."
+          git diff --check
+
+      - name: Commit Changes
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -A
+
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+          else
+            git commit -m "Changed: Configure MediaX application identity"
+            git push
+          fi
